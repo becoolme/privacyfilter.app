@@ -6,7 +6,9 @@ const HUGGING_FACE_ORIGIN = "https://huggingface.co";
 
 const ALLOWED_HF_PATH_PREFIXES = [
   "/openai/privacy-filter/",
-  "/api/models/openai/privacy-filter"
+  "/api/models/openai/privacy-filter",
+  "/onnx-community/nym-pii-multilingual-ONNX/",
+  "/api/models/onnx-community/nym-pii-multilingual-ONNX"
 ];
 
 const proxyHeaders = [

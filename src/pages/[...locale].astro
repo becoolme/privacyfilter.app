@@ -729,7 +729,10 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
           : `${window.location.origin}/hf/`;
       env.useBrowserCache = true;
       env.useWasmCache = true;
-      env.cacheKey = "privacy-filter-model-v1";
+      env.cacheKey = "privacy-filter-model-v2";
+
+      const PRIMARY_MODEL = "openai/privacy-filter";
+      const FALLBACK_MODEL = "onnx-community/nym-pii-multilingual-ONNX";
 
       const isMobileLikeDevice = () => {
         const coarsePointer = window.matchMedia?.("(pointer: coarse)")?.matches ?? false;
@@ -738,9 +741,16 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         return coarsePointer || mobileUserAgent || deviceMemory <= 4;
       };
 
+      const isSafariBrowser = () => {
+        const ua = navigator.userAgent || "";
+        return /Safari/i.test(ua) && !/Chrome|Chromium|CriOS|Edg|EdgiOS|OPR|Firefox|FxiOS/i.test(ua);
+      };
+
       const mobileLikeDevice = isMobileLikeDevice();
+      const safariBrowser = isSafariBrowser();
       if (env.backends?.onnx?.wasm) {
-        env.backends.onnx.wasm.numThreads = mobileLikeDevice ? 1 : Math.min(navigator.hardwareConcurrency || 4, 4);
+        env.backends.onnx.wasm.numThreads =
+          mobileLikeDevice || safariBrowser ? 1 : Math.min(navigator.hardwareConcurrency || 4, 4);
       }
 
       const inputText = document.querySelector("#inputText");
@@ -768,6 +778,8 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
       const statusDetail = document.querySelector("#statusDetail");
 
       let classifier = null;
+      let activeModelTier = "primary";
+      let activeModelDescriptor = "";
       let lastRedacted = "";
       let lastSource = "";
       let lastSpans = [];
@@ -799,9 +811,73 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         statusDetail.textContent = detail;
       };
 
-      const getDevice = () => {
-        if (mobileLikeDevice) return "wasm";
-        return "gpu" in navigator ? "webgpu" : "wasm";
+      const probeWebGpu = async () => {
+        if (!("gpu" in navigator) || !navigator.gpu?.requestAdapter) {
+          return { available: false, hasF16: false };
+        }
+        try {
+          const adapter = await navigator.gpu.requestAdapter();
+          if (!adapter) return { available: false, hasF16: false };
+          return {
+            available: true,
+            hasF16: Boolean(adapter.features?.has?.("shader-f16"))
+          };
+        } catch {
+          return { available: false, hasF16: false };
+        }
+      };
+
+      const resolveModelCandidates = async () => {
+        if (mobileLikeDevice) {
+          return [
+            { model: FALLBACK_MODEL, tier: "fallback", device: "wasm", dtype: "q4", shortName: "nym-pii" }
+          ];
+        }
+
+        const webgpu = await probeWebGpu();
+        if (safariBrowser) {
+          const candidates = [];
+          if (webgpu.available) {
+            candidates.push({
+              model: FALLBACK_MODEL,
+              tier: "fallback",
+              device: "webgpu",
+              dtype: "q4",
+              shortName: "nym-pii"
+            });
+          }
+          candidates.push({
+            model: FALLBACK_MODEL,
+            tier: "fallback",
+            device: "wasm",
+            dtype: "q4",
+            shortName: "nym-pii"
+          });
+          return candidates;
+        }
+
+        if (webgpu.available) {
+          return [
+            {
+              model: PRIMARY_MODEL,
+              tier: "primary",
+              device: "webgpu",
+              dtype: webgpu.hasF16 ? "q4f16" : "q4",
+              shortName: "privacy-filter"
+            },
+            {
+              model: FALLBACK_MODEL,
+              tier: "fallback",
+              device: "wasm",
+              dtype: "q4",
+              shortName: "nym-pii"
+            }
+          ];
+        }
+
+        return [
+          { model: FALLBACK_MODEL, tier: "fallback", device: "wasm", dtype: "q4", shortName: "nym-pii" }
+        ];
       };
 
       const labelFor = (label) => i18n[currentLocale].labels[label] || i18n.en.labels[label] || label;
@@ -1115,26 +1191,40 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         if (classifier) return classifier;
         if (modelPromise) return modelPromise;
 
-        const device = getDevice();
         modelLoading = true;
-        setStatus("loading", t("loadingModel"), t("loadingModelDetail", device));
         runButton.textContent = t("modelLoadingButton");
 
-        modelPromise = pipeline("token-classification", "openai/privacy-filter", {
-            device,
-            dtype: "q4",
-            progress_callback: (progress) => {
-              if (!progress?.file) return;
-              const percent = Number.isFinite(progress.progress) ? ` ${Math.round(progress.progress)}%` : "";
-              setStatus("loading", t("downloadingModel"), `${progress.file}${percent}`);
+        modelPromise = (async () => {
+          const candidates = await resolveModelCandidates();
+          let lastError = null;
+
+          for (const candidate of candidates) {
+            const descriptor = `${candidate.device} · ${candidate.dtype} · ${candidate.shortName}`;
+            setStatus("loading", t("loadingModel"), t("loadingModelDetail", descriptor));
+            try {
+              const loadedClassifier = await pipeline("token-classification", candidate.model, {
+                device: candidate.device,
+                dtype: candidate.dtype,
+                progress_callback: (progress) => {
+                  if (!progress?.file) return;
+                  const percent = Number.isFinite(progress.progress) ? ` ${Math.round(progress.progress)}%` : "";
+                  setStatus("loading", t("downloadingModel"), `${candidate.shortName} · ${progress.file}${percent}`);
+                }
+              });
+              classifier = loadedClassifier;
+              activeModelTier = candidate.tier;
+              activeModelDescriptor = descriptor;
+              setStatus("ready", t("readyTitle"), t("readyDetail", descriptor));
+              scheduleDetection(0);
+              return classifier;
+            } catch (error) {
+              lastError = error;
+              console.warn(`Failed to load ${candidate.model} (${candidate.device}/${candidate.dtype}), trying fallback...`, error);
             }
-          })
-          .then((loadedClassifier) => {
-            classifier = loadedClassifier;
-            setStatus("ready", t("readyTitle"), t("readyDetail", device));
-            scheduleDetection(0);
-            return classifier;
-          })
+          }
+
+          throw lastError ?? new Error("No compatible model backend could be loaded.");
+        })()
           .catch((error) => {
             console.error(error);
             const message = error instanceof Error ? error.message : String(error);
@@ -1381,15 +1471,7 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
             return;
           }
 
-          const raw = await classifier(text, { aggregation_strategy: "simple" });
-          let searchFrom = 0;
-          const spans = raw
-            .map((span) => {
-              const normalized = normalizeSpan(span, text, searchFrom);
-              if (normalized.end > searchFrom) searchFrom = normalized.end;
-              return normalized;
-            })
-            .filter((span) => span.text);
+          const spans = await classifyText(text);
 
           renderImageOverlays(text, spans, words);
           lastImageDebug = {
@@ -1557,8 +1639,177 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         if (!maskDragState) imageCanvas.style.cursor = "crosshair";
       };
 
+      const nymLabelMap = {
+        GIVEN_NAME: "private_person",
+        SURNAME: "private_person",
+        FIRST_NAME: "private_person",
+        LAST_NAME: "private_person",
+        NAME: "private_person",
+        PERSON: "private_person",
+        USERNAME: "private_person",
+        EMAIL: "private_email",
+        EMAIL_ADDRESS: "private_email",
+        PHONE: "private_phone",
+        PHONE_NUMBER: "private_phone",
+        TELEPHONE: "private_phone",
+        MOBILE: "private_phone",
+        FAX: "private_phone",
+        STREET_ADDRESS: "private_address",
+        STREET_NAME: "private_address",
+        BUILDING_NUMBER: "private_address",
+        CITY: "private_address",
+        STATE: "private_address",
+        COUNTY: "private_address",
+        COUNTRY: "private_address",
+        ZIP_CODE: "private_address",
+        POSTAL_CODE: "private_address",
+        ADDRESS: "private_address",
+        LOCATION: "private_address",
+        SECONDARY_ADDRESS: "private_address",
+        ACCOUNT_NUMBER: "account_number",
+        BANK_ACCOUNT: "account_number",
+        CUSTOMER_ID: "account_number",
+        USER_ID: "account_number",
+        EMPLOYEE_ID: "account_number",
+        ROUTING_NUMBER: "account_number",
+        IBAN: "account_number",
+        CREDIT_CARD: "account_number",
+        CARD_NUMBER: "account_number",
+        TAX_ID: "account_number",
+        SSN: "account_number",
+        NATIONAL_ID: "account_number",
+        PASSPORT: "account_number",
+        DRIVER_LICENSE: "account_number",
+        LICENSE_NUMBER: "account_number",
+        DATE: "private_date",
+        DATE_OF_BIRTH: "private_date",
+        DOB: "private_date",
+        TIME: "private_date",
+        URL: "private_url",
+        WEBSITE: "private_url",
+        IP_ADDRESS: "private_url",
+        IPV4: "private_url",
+        IPV6: "private_url",
+        PASSWORD: "secret",
+        SECRET: "secret",
+        API_KEY: "secret",
+        TOKEN: "secret",
+        PIN: "secret",
+        CVV: "secret",
+        ACCESS_KEY: "secret",
+        PRIVATE_KEY: "secret"
+      };
+
+      const canonicalLabelSet = new Set(Object.keys(labelColors));
+
+      const mapToCanonicalLabel = (rawLabel) => {
+        if (canonicalLabelSet.has(rawLabel)) return rawLabel;
+        const normalized = String(rawLabel || "")
+          .replace(/^[BIES]-/i, "")
+          .trim()
+          .toUpperCase();
+        return nymLabelMap[normalized] || rawLabel;
+      };
+
+      const supplementRegexRules = [
+        {
+          label: "secret",
+          priority: 100,
+          regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-(?:live|test|proj|ant-api\d+)?-?[A-Za-z0-9_-]{12,}\b|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g
+        },
+        {
+          label: "private_url",
+          priority: 95,
+          regex: /https?:\/\/[^\s<>"{}|\\^`]+/g
+        },
+        {
+          label: "account_number",
+          priority: 85,
+          regex: /\b(?:[A-Z]{2,6}-){1,3}\d{4,}(?:-\d{2,})*\b/g
+        },
+        {
+          label: "private_date",
+          priority: 75,
+          regex: /\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}\.?\s+(?:de\s+)?(?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|janeiro|fevereiro|março|maio|junho|julho|outubro|novembro|dezembro|Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر)(?:\s+de)?\s+\d{4}(?:\s*года)?(?=$|[\s.,;:!?)]|$)|\d{4}\s*[年년]\s*\d{1,2}\s*[月월]\s*\d{1,2}\s*[日일]/gi
+        }
+      ];
+
+      const detectRegexSupplements = (source) => {
+        const hits = [];
+        for (const rule of supplementRegexRules) {
+          rule.regex.lastIndex = 0;
+          let match;
+          while ((match = rule.regex.exec(source)) !== null) {
+            const text = match[0];
+            hits.push({
+              label: rule.label,
+              score: 0.99,
+              text,
+              start: match.index,
+              end: match.index + text.length,
+              priority: rule.priority
+            });
+          }
+        }
+        return hits;
+      };
+
+      const mergeAdjacentSameLabelSpans = (source, spans) => {
+        const sorted = spans
+          .filter((span) => span.start >= 0 && span.end > span.start)
+          .sort((a, b) => a.start - b.start || b.end - a.end);
+
+        const merged = [];
+        for (const span of sorted) {
+          const prev = merged[merged.length - 1];
+          if (prev && prev.label === span.label && span.start >= prev.end) {
+            const gap = source.slice(prev.end, span.start);
+            const isCjkJoin = gap === "";
+            const isSpaceJoin = /^\s+$/.test(gap);
+            if (isCjkJoin || isSpaceJoin) {
+              prev.end = span.end;
+              prev.text = source.slice(prev.start, prev.end);
+              prev.score = Math.min(prev.score, span.score);
+              continue;
+            }
+          }
+          merged.push({ ...span });
+        }
+        return merged;
+      };
+
+      const resolveSpanConflicts = (modelSpans, supplementSpans) => {
+        // Prefer regex supplements for secret/url/account/date when overlapping model spans
+        const accepted = [...supplementSpans].sort(
+          (a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (b.end - b.start) - (a.end - a.start)
+        );
+        const chosen = [];
+        for (const sup of accepted) {
+          const overlaps = chosen.some((c) => sup.start < c.end && sup.end > c.start);
+          if (!overlaps) {
+            chosen.push({
+              label: sup.label,
+              score: sup.score,
+              text: sup.text,
+              start: sup.start,
+              end: sup.end
+            });
+          }
+        }
+        for (const span of modelSpans) {
+          if (span.start < 0 || span.end <= span.start) continue;
+          if (!canonicalLabelSet.has(span.label)) continue;
+          const overlaps = chosen.some((c) => span.start < c.end && span.end > c.start);
+          if (!overlaps) {
+            chosen.push(span);
+          }
+        }
+        return chosen.sort((a, b) => a.start - b.start || b.end - a.end);
+      };
+
       const normalizeSpan = (span, source, searchFrom) => {
-        const label = span.entity_group || span.entity || "unknown";
+        const rawLabel = span.entity_group || span.entity || "unknown";
+        const label = activeModelTier === "fallback" ? mapToCanonicalLabel(rawLabel) : rawLabel;
         const cleanWord = String(span.word || "").replace(/^##/, "").trim();
         let start = Number.isInteger(span.start) ? span.start : -1;
         let end = Number.isInteger(span.end) ? span.end : -1;
@@ -1578,6 +1829,26 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
           start,
           end
         };
+      };
+
+      const classifyText = async (source) => {
+        const raw = await classifier(source, { aggregation_strategy: "simple" });
+        let searchFrom = 0;
+        const modelSpans = raw
+          .map((span) => {
+            const normalized = normalizeSpan(span, source, searchFrom);
+            if (normalized.end > searchFrom) searchFrom = normalized.end;
+            return normalized;
+          })
+          .filter((span) => span.text);
+
+        if (activeModelTier !== "fallback") {
+          return modelSpans;
+        }
+
+        const supplements = detectRegexSupplements(source);
+        const resolved = resolveSpanConflicts(modelSpans, supplements);
+        return mergeAdjacentSameLabelSpans(source, resolved);
       };
 
       const getEffectiveSpans = (spans) => {
@@ -1687,20 +1958,18 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         setStatus("loading", t("detecting"), t("detectingDetail"));
 
         try {
-          const raw = await classifier(source, { aggregation_strategy: "simple" });
-          let searchFrom = 0;
-          const spans = raw
-            .map((span) => {
-              const normalized = normalizeSpan(span, source, searchFrom);
-              if (normalized.end > searchFrom) searchFrom = normalized.end;
-              return normalized;
-            })
-            .filter((span) => span.text);
+          const spans = await classifyText(source);
 
           lastSource = source;
           lastSpans = spans;
           const detectedCount = renderResult();
-          setStatus("ready", t("doneTitle"), t("doneDetail", detectedCount));
+          setStatus(
+            "ready",
+            t("doneTitle"),
+            activeModelDescriptor
+              ? `${t("doneDetail", detectedCount)} (${activeModelDescriptor})`
+              : t("doneDetail", detectedCount)
+          );
         } catch (error) {
           console.error(error);
           const message = error instanceof Error ? error.message : String(error);
