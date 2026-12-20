@@ -14,6 +14,14 @@ import {
   type BlogLocale
 } from "../lib/blog";
 import BlogLanguageSwitcher from "../components/BlogLanguageSwitcher.astro";
+import {
+  OG_BLOG_IMAGE,
+  OG_IMAGE_WIDTH,
+  OG_IMAGE_HEIGHT,
+  ORG_NAME,
+  LOGO_URL,
+  SITE_ORIGIN
+} from "../lib/site.js";
 
 interface Props {
   locale: BlogLocale;
@@ -44,11 +52,14 @@ const languageOptions = localeNames.map((l) => ({
     <meta name="theme-color" content="#1769e0" />
     <meta name="color-scheme" content="light" />
     <link rel="canonical" href={canonicalUrl} />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
     <link
       rel="icon"
       type="image/svg+xml"
       href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231769e0'/%3E%3Cpath d='M50 22 28 32v18c0 14 9 22 22 28 13-6 22-14 22-28V32L50 22zm0 14 14 6v8c0 9-6 14-14 18-8-4-14-9-14-18v-8l14-6z' fill='%23fff'/%3E%3C/svg%3E"
     />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="alternate" type="application/rss+xml" title="Privacy Filter Blog" href="/blog/rss.xml" />
     {allBlogLocales.map((l) => (
       <link rel="alternate" hreflang={htmlLangFor(l)} href={absoluteUrl(blogIndexPath(l), Astro.site)} />
     ))}
@@ -59,9 +70,26 @@ const languageOptions = localeNames.map((l) => ({
     <meta property="og:description" content={tBlog.metaDescription} />
     <meta property="og:site_name" content="Privacy Filter" />
     <meta property="og:locale" content={ogLocaleFor(locale)} />
-    <meta name="twitter:card" content="summary" />
+    <meta property="og:image" content={OG_BLOG_IMAGE} />
+    <meta property="og:image:width" content={OG_IMAGE_WIDTH} />
+    <meta property="og:image:height" content={OG_IMAGE_HEIGHT} />
+    <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content={tBlog.pageTitle} />
     <meta name="twitter:description" content={tBlog.metaDescription} />
+    <meta name="twitter:image" content={OG_BLOG_IMAGE} />
+    <script
+      type="application/ld+json"
+      is:inline
+      set:html={JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "Blog",
+        name: tBlog.pageTitle,
+        description: tBlog.metaDescription,
+        url: canonicalUrl,
+        inLanguage: htmlLangFor(locale),
+        publisher: { "@type": "Organization", name: ORG_NAME, url: SITE_ORIGIN, logo: LOGO_URL }
+      })}
+    />
   </head>
   <body class="bg-bg text-text">
     <main class="mx-auto w-full max-w-[860px] px-4 py-8 lg:py-9">
