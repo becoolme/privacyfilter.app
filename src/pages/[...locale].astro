@@ -47,6 +47,9 @@ const repoIssuesUrl = `${repoUrl}/issues`;
 const repoLicenseUrl = `${repoUrl}/blob/main/LICENSE`;
 const repoContribUrl = `${repoUrl}/blob/main/CONTRIBUTING.md`;
 const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
+const siteOrigin = Astro.site ? Astro.site.origin : "https://privacyfilter.app";
+const toAbsoluteUrl = (path: string) => new URL(path === "/" ? "/" : `${path.replace(/\/$/, "")}/`, siteOrigin).toString();
+const canonicalUrl = toAbsoluteUrl(currentPath);
 ---
 
 <!doctype html>
@@ -63,6 +66,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
     <meta name="robots" content="index,follow,max-image-preview:large" />
     <meta name="theme-color" content="#1769e0" />
     <meta name="color-scheme" content="light" />
+    <link rel="canonical" href={canonicalUrl} />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -73,12 +77,13 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
       <link
         rel="alternate"
         hreflang={localeToHtmlLang[l.locale]}
-        href={l.path}
+        href={toAbsoluteUrl(l.path)}
       />
     ))}
-    <link rel="alternate" hreflang="x-default" href="/" />
+    <link rel="alternate" hreflang="x-default" href={toAbsoluteUrl("/")} />
 
     <meta property="og:type" content="website" />
+    <meta property="og:url" content={canonicalUrl} />
     <meta property="og:title" content={meta.ogTitle} />
     <meta property="og:description" content={meta.ogDescription} />
     <meta property="og:site_name" content="Privacy Filter" />
@@ -87,7 +92,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
       <meta property="og:locale:alternate" content={alt} />
     ))}
 
-    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:card" content="summary" />
     <meta name="twitter:title" content={meta.ogTitle} />
     <meta name="twitter:description" content={meta.ogDescription} />
 
@@ -103,6 +108,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         "@context": "https://schema.org",
         "@type": "WebApplication",
         name: "Privacy Filter",
+        url: canonicalUrl,
         description: meta.metaDescription,
         applicationCategory: "SecurityApplication",
         operatingSystem: "Any (Web)",
@@ -397,12 +403,19 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
                 <input id="imageDebugToggle" type="checkbox" class="accent-accent" />
                 {t.imageDebugLabel ?? "Debug"}
               </label>
-              <div class="grid grid-cols-3 gap-1.5 w-full sm:w-auto">
+              <div class="flex flex-wrap gap-1.5 w-full sm:w-auto">
                 <button
                   id="addMaskButton"
                   type="button"
                   class="inline-flex min-h-[34px] items-center justify-center px-2.5 border border-line bg-white text-xs leading-none text-text font-bold cursor-pointer hover:border-accent hover:text-accent transition-colors whitespace-nowrap"
                   >{t.imageAddMaskButton ?? "Add mask"}</button
+                >
+                <button
+                  id="deleteMaskButton"
+                  type="button"
+                  disabled
+                  class="inline-flex min-h-[34px] items-center justify-center px-2.5 border border-line bg-white text-xs leading-none text-text font-bold cursor-pointer hover:border-bad hover:text-bad disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                  >{t.imageDeleteMaskButton ?? "Delete"}</button
                 >
                 <button
                   id="downloadImageButton"
@@ -747,6 +760,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
       const imageInputPreview = document.querySelector("#imageInputPreview");
       const imageCanvas = document.querySelector("#imageCanvas");
       const addMaskButton = document.querySelector("#addMaskButton");
+      const deleteMaskButton = document.querySelector("#deleteMaskButton");
       const downloadImageButton = document.querySelector("#downloadImageButton");
       const imageSpanCount = document.querySelector("#imageSpanCount");
       const statusDot = document.querySelector("#statusDot");
@@ -923,12 +937,20 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         return canvas.toDataURL("image/png");
       };
 
+      const updateDeleteMaskButton = () => {
+        if (deleteMaskButton) {
+          deleteMaskButton.disabled = selectedMaskId === null;
+        }
+      };
+
       const drawImageCanvas = () => {
         if (!currentImageElement) return;
 
         const { width, height } = currentImageNaturalSize;
-        imageCanvas.width = width;
-        imageCanvas.height = height;
+        if (imageCanvas.width !== width || imageCanvas.height !== height) {
+          imageCanvas.width = width;
+          imageCanvas.height = height;
+        }
         const ctx = imageCanvas.getContext("2d");
         ctx.clearRect(0, 0, width, height);
         ctx.drawImage(currentImageElement, 0, 0, width, height);
@@ -954,6 +976,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         }
 
         updateImageSpanCount(imageMasks.length);
+        updateDeleteMaskButton();
       };
 
       const clampMask = (mask) => {
@@ -1029,6 +1052,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         imageMasks = [];
         selectedMaskId = null;
         updateImageSpanCount(0);
+        updateDeleteMaskButton();
         renderImageDebug();
         imageStatus.textContent = t("imageStatusReady") ?? "Image ready. OCR will run locally in your browser.";
 
@@ -1126,12 +1150,27 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         return modelPromise;
       };
 
+      const ocrLangByLocale = {
+        en: "eng",
+        ja: "jpn",
+        "zh-CN": "chi_sim",
+        "zh-TW": "chi_tra",
+        es: "spa",
+        de: "deu",
+        fr: "fra",
+        ru: "rus",
+        "pt-BR": "por",
+        ar: "ara",
+        ko: "kor"
+      };
+
       const loadOcrWorker = async () => {
         if (ocrWorker) return ocrWorker;
         if (ocrPromise) return ocrPromise;
 
+        const ocrLang = ocrLangByLocale[currentLocale] ?? "eng";
         imageStatus.textContent = t("imageOcrLoading") ?? "Loading local OCR model...";
-        ocrPromise = createWorker("eng", 1, {
+        ocrPromise = createWorker(ocrLang, 1, {
           logger: (message) => {
             if (!message?.status) return;
             const percent = Number.isFinite(message.progress)
@@ -1541,16 +1580,26 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         };
       };
 
-      const redact = (source, spans) => {
-        const usable = spans
+      const getEffectiveSpans = (spans) => {
+        const sorted = spans
           .filter((span) => span.start >= 0 && span.end > span.start)
           .sort((a, b) => a.start - b.start || b.end - a.end);
 
+        const effective = [];
+        let cursor = 0;
+        for (const span of sorted) {
+          if (span.start < cursor) continue;
+          effective.push(span);
+          cursor = span.end;
+        }
+        return effective;
+      };
+
+      const redact = (source, effectiveSpans) => {
         let cursor = 0;
         let output = "";
 
-        for (const span of usable) {
-          if (span.start < cursor) continue;
+        for (const span of effectiveSpans) {
           output += source.slice(cursor, span.start);
           output += `[${labelFor(span.label)}]`;
           cursor = span.end;
@@ -1559,12 +1608,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         return output + source.slice(cursor);
       };
 
-      const getUsableSpans = (spans) =>
-        spans
-          .filter((span) => span.start >= 0 && span.end > span.start)
-          .sort((a, b) => a.start - b.start || b.end - a.end);
-
-      const renderAnnotatedResult = () => {
+      const renderAnnotatedResult = (effectiveSpans) => {
         annotatedText.replaceChildren();
 
         if (!lastSource) {
@@ -1572,16 +1616,13 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
           return;
         }
 
-        const usable = getUsableSpans(lastSpans);
-        if (!usable.length) {
+        if (!effectiveSpans.length) {
           annotatedText.textContent = lastSource;
           return;
         }
 
         let cursor = 0;
-        for (const span of usable) {
-          if (span.start < cursor) continue;
-
+        for (const span of effectiveSpans) {
           if (span.start > cursor) {
             annotatedText.append(document.createTextNode(lastSource.slice(cursor, span.start)));
           }
@@ -1609,11 +1650,13 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
       };
 
       const renderResult = () => {
-        lastRedacted = redact(lastSource, lastSpans);
-        renderAnnotatedResult();
+        const effectiveSpans = getEffectiveSpans(lastSpans);
+        lastRedacted = redact(lastSource, effectiveSpans);
+        renderAnnotatedResult(effectiveSpans);
         redactedText.textContent = lastRedacted || t("redactedIdle");
-        updateSpanCount(lastSpans.length);
+        updateSpanCount(effectiveSpans.length);
         copyButton.disabled = !lastRedacted;
+        return effectiveSpans.length;
       };
 
       const runDetection = async () => {
@@ -1656,8 +1699,8 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
 
           lastSource = source;
           lastSpans = spans;
-          renderResult();
-          setStatus("ready", t("doneTitle"), t("doneDetail", spans.length));
+          const detectedCount = renderResult();
+          setStatus("ready", t("doneTitle"), t("doneDetail", detectedCount));
         } catch (error) {
           console.error(error);
           const message = error instanceof Error ? error.message : String(error);
@@ -1698,6 +1741,7 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
       imageDebugToggle.addEventListener("change", renderImageDebug);
       runImageButton.addEventListener("click", runImageDetection);
       addMaskButton.addEventListener("click", addManualMask);
+      deleteMaskButton?.addEventListener("click", deleteSelectedMask);
       downloadImageButton.addEventListener("click", downloadMaskedImage);
       imageCanvas.addEventListener("pointerdown", handleCanvasPointerDown);
       imageCanvas.addEventListener("pointermove", handleCanvasPointerMove);
@@ -1711,13 +1755,25 @@ const blogPath = pathLocale ? `/${pathLocale}/blog/` : "/blog/";
         if (!file) return;
 
         const objectUrl = URL.createObjectURL(file);
-        await setImageSource(objectUrl, file);
-        currentImageObjectUrl = objectUrl;
-        runImageDetection();
+        try {
+          await setImageSource(objectUrl, file);
+          currentImageObjectUrl = objectUrl;
+          runImageDetection();
+        } catch (error) {
+          URL.revokeObjectURL(objectUrl);
+          console.error(error);
+          const message = error instanceof Error ? error.message : String(error);
+          imageStatus.textContent = `${t("imageError") ?? "Image scan failed."} ${message}`;
+        }
       });
       copyButton.addEventListener("click", async () => {
-        await navigator.clipboard.writeText(lastRedacted);
-        setStatus("ready", t("copiedTitle"), t("copiedDetail"));
+        try {
+          await navigator.clipboard.writeText(lastRedacted);
+          setStatus("ready", t("copiedTitle"), t("copiedDetail"));
+        } catch (error) {
+          console.error(error);
+          setStatus("error", t("copyError") ?? "Copy failed", error instanceof Error ? error.message : String(error));
+        }
       });
       renderDemos();
       renderImageDemos();

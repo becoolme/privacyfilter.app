@@ -4,6 +4,11 @@ interface Env {
 
 const HUGGING_FACE_ORIGIN = "https://huggingface.co";
 
+const ALLOWED_HF_PATH_PREFIXES = [
+  "/openai/privacy-filter/",
+  "/api/models/openai/privacy-filter"
+];
+
 const proxyHeaders = [
   "accept",
   "accept-encoding",
@@ -21,12 +26,28 @@ const CORS_HEADERS = {
     "Accept-Ranges, Content-Length, Content-Range, Content-Type, ETag, X-Repo-Commit"
 } as const;
 
-const CROSS_ORIGIN_ISOLATION_HEADERS = {
+const SECURITY_HEADERS = {
   "Cross-Origin-Opener-Policy": "same-origin",
-  "Cross-Origin-Embedder-Policy": "require-corp"
+  "Cross-Origin-Embedder-Policy": "require-corp",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "X-Frame-Options": "DENY"
 } as const;
 
-async function proxyHuggingFace(request: Request, url: URL) {
+function isAllowedHfPath(pathname: string): boolean {
+  let decoded = pathname;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  if (decoded.includes("..") || decoded.includes("\\")) {
+    return false;
+  }
+  return ALLOWED_HF_PATH_PREFIXES.some((prefix) => decoded.startsWith(prefix));
+}
+
+async function proxyHuggingFace(request: Request, url: URL, ctx: ExecutionContext) {
   if (request.method === "OPTIONS") {
     return new Response(null, {
       status: 204,
@@ -36,6 +57,11 @@ async function proxyHuggingFace(request: Request, url: URL) {
 
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method Not Allowed", { status: 405 });
+  }
+
+  const hfPath = url.pathname.replace(/^\/hf\//, "/");
+  if (!isAllowedHfPath(hfPath)) {
+    return new Response("Forbidden", { status: 403 });
   }
 
   const cache = caches.default;
@@ -58,7 +84,10 @@ async function proxyHuggingFace(request: Request, url: URL) {
     }
   }
 
-  const upstreamUrl = new URL(url.pathname.replace(/^\/hf\//, "/"), HUGGING_FACE_ORIGIN);
+  const upstreamUrl = new URL(hfPath, HUGGING_FACE_ORIGIN);
+  if (upstreamUrl.origin !== HUGGING_FACE_ORIGIN) {
+    return new Response("Forbidden", { status: 403 });
+  }
   upstreamUrl.search = url.search;
 
   const headers = new Headers();
@@ -78,7 +107,12 @@ async function proxyHuggingFace(request: Request, url: URL) {
   for (const [key, value] of Object.entries(CORS_HEADERS)) {
     responseHeaders.set(key, value);
   }
-  responseHeaders.set("Cache-Control", "public, max-age=31536000, immutable");
+  responseHeaders.set("X-Content-Type-Options", "nosniff");
+  if (upstreamResponse.ok) {
+    responseHeaders.set("Cache-Control", "public, max-age=31536000, immutable");
+  } else {
+    responseHeaders.set("Cache-Control", "no-store");
+  }
   responseHeaders.set("X-PrivacyFilter-Cache", "MISS");
 
   const response = new Response(upstreamResponse.body, {
@@ -87,20 +121,21 @@ async function proxyHuggingFace(request: Request, url: URL) {
     headers: responseHeaders
   });
 
-  if (request.method === "GET" && upstreamResponse.ok) {
-    try {
-      await cache.put(cacheKey, response.clone());
-    } catch (error) {
-      console.warn("Failed to cache Hugging Face asset", upstreamUrl.toString(), error);
-    }
+  if (request.method === "GET" && upstreamResponse.ok && upstreamResponse.status !== 206) {
+    const toCache = response.clone();
+    ctx.waitUntil(
+      cache.put(cacheKey, toCache).catch((error) => {
+        console.warn("Failed to cache Hugging Face asset", upstreamUrl.toString(), error);
+      })
+    );
   }
 
   return response;
 }
 
-function withCrossOriginIsolation(response: Response): Response {
+function withSecurityHeaders(response: Response): Response {
   const headers = new Headers(response.headers);
-  for (const [key, value] of Object.entries(CROSS_ORIGIN_ISOLATION_HEADERS)) {
+  for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(key, value);
   }
   return new Response(response.body, {
@@ -111,14 +146,14 @@ function withCrossOriginIsolation(response: Response): Response {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (url.pathname.startsWith("/hf/")) {
-      return proxyHuggingFace(request, url);
+      return proxyHuggingFace(request, url, ctx);
     }
 
     const assetResponse = await env.ASSETS.fetch(request);
-    return withCrossOriginIsolation(assetResponse);
+    return withSecurityHeaders(assetResponse);
   }
 };

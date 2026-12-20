@@ -1,4 +1,10 @@
 import { getCollection, type CollectionEntry } from "astro:content";
+import {
+  localeNames,
+  localeToHtmlLang,
+  localeToOgLocale,
+  routeToLocale
+} from "./i18n.js";
 
 export type BlogLocale =
   | "en"
@@ -13,47 +19,12 @@ export type BlogLocale =
   | "ar"
   | "ko";
 
-const localePathPrefix: Record<BlogLocale, string> = {
-  en: "",
-  ja: "/ja",
-  "zh-CN": "/zh-hans",
-  "zh-TW": "/zh-hant",
-  es: "/es",
-  de: "/de",
-  fr: "/fr",
-  ru: "/ru",
-  "pt-BR": "/pt-br",
-  ar: "/ar",
-  ko: "/ko"
-};
-
-const localeLangAttr: Record<BlogLocale, string> = {
-  en: "en",
-  ja: "ja",
-  "zh-CN": "zh-CN",
-  "zh-TW": "zh-TW",
-  es: "es",
-  de: "de",
-  fr: "fr",
-  ru: "ru",
-  "pt-BR": "pt-BR",
-  ar: "ar",
-  ko: "ko"
-};
-
-const localeOg: Record<BlogLocale, string> = {
-  en: "en_US",
-  ja: "ja_JP",
-  "zh-CN": "zh_CN",
-  "zh-TW": "zh_TW",
-  es: "es_ES",
-  de: "de_DE",
-  fr: "fr_FR",
-  ru: "ru_RU",
-  "pt-BR": "pt_BR",
-  ar: "ar_AR",
-  ko: "ko_KR"
-};
+const localePathPrefix: Record<BlogLocale, string> = Object.fromEntries(
+  localeNames.map((entry) => [
+    entry.locale,
+    entry.path === "/" ? "" : entry.path
+  ])
+) as Record<BlogLocale, string>;
 
 const localeDateLocale: Record<BlogLocale, string> = {
   en: "en-US",
@@ -71,19 +42,9 @@ const localeDateLocale: Record<BlogLocale, string> = {
 
 export type BlogPost = CollectionEntry<"blog">;
 
-const idPrefixToLocale: Record<string, BlogLocale> = {
-  en: "en",
-  ja: "ja",
-  "zh-cn": "zh-CN",
-  "zh-tw": "zh-TW",
-  es: "es",
-  de: "de",
-  fr: "fr",
-  ru: "ru",
-  "pt-br": "pt-BR",
-  ar: "ar",
-  ko: "ko"
-};
+const idPrefixToLocale: Record<string, BlogLocale> = Object.fromEntries(
+  localeNames.map((entry) => [entry.locale.toLowerCase(), entry.locale])
+) as Record<string, BlogLocale>;
 
 export function postLocale(post: BlogPost): BlogLocale {
   const head = post.id.split("/")[0].toLowerCase();
@@ -108,11 +69,16 @@ export function homePath(locale: BlogLocale): string {
 }
 
 export function htmlLangFor(locale: BlogLocale): string {
-  return localeLangAttr[locale];
+  return (localeToHtmlLang as Record<BlogLocale, string>)[locale];
 }
 
 export function ogLocaleFor(locale: BlogLocale): string {
-  return localeOg[locale];
+  return (localeToOgLocale as Record<BlogLocale, string>)[locale];
+}
+
+export function absoluteUrl(path: string, site?: URL): string {
+  const origin = site ? site.origin : "https://privacyfilter.app";
+  return new URL(path, origin).toString();
 }
 
 export function formatPostDate(date: Date, locale: BlogLocale): string {
@@ -164,46 +130,17 @@ export async function getAllAlternates(slug: string): Promise<
   });
 }
 
-export const allBlogLocales: BlogLocale[] = [
-  "en",
-  "ja",
-  "zh-CN",
-  "zh-TW",
-  "es",
-  "de",
-  "fr",
-  "ru",
-  "pt-BR",
-  "ar",
-  "ko"
-];
-
-const langParamToLocale: Record<string, BlogLocale> = {
-  ja: "ja",
-  "zh-hans": "zh-CN",
-  "zh-hant": "zh-TW",
-  es: "es",
-  de: "de",
-  fr: "fr",
-  ru: "ru",
-  "pt-br": "pt-BR",
-  ar: "ar",
-  ko: "ko"
-};
+export const allBlogLocales: BlogLocale[] = localeNames.map(
+  (entry) => entry.locale as BlogLocale
+);
 
 export function localeFromLangParam(lang: string): BlogLocale | null {
-  return langParamToLocale[lang] ?? null;
+  if (!lang) return null;
+  return ((routeToLocale as Record<string, BlogLocale>)[lang] ?? null);
 }
 
-export const localizedLangParams: { lang: string; locale: BlogLocale }[] = [
-  { lang: "ja", locale: "ja" },
-  { lang: "zh-hans", locale: "zh-CN" },
-  { lang: "zh-hant", locale: "zh-TW" },
-  { lang: "es", locale: "es" },
-  { lang: "de", locale: "de" },
-  { lang: "fr", locale: "fr" },
-  { lang: "ru", locale: "ru" },
-  { lang: "pt-br", locale: "pt-BR" },
-  { lang: "ar", locale: "ar" },
-  { lang: "ko", locale: "ko" }
-];
+export const localizedLangParams: { lang: string; locale: BlogLocale }[] = Object.entries(
+  routeToLocale
+)
+  .filter(([lang]) => lang !== "")
+  .map(([lang, locale]) => ({ lang, locale: locale as BlogLocale }));

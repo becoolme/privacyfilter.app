@@ -14,7 +14,7 @@ A free, in-browser **privacy remover** that detects PII (names, emails, phone nu
   - `private_person` · `private_email` · `private_phone` · `private_address`
   - `account_number` · `private_date` · `private_url` · `secret`
 - **Image OCR + PII** — scan screenshots with on-device Tesseract OCR, then mask sensitive regions
-- **Multilingual UI** — English, 简体中文, 繁體中文, 日本語
+- **Multilingual UI** — 11 languages (English, 简体中文, 繁體中文, 日本語, Español, Deutsch, Français, Русский, Português (BR), العربية, 한국어)
 - **Static site** — deploys anywhere (Cloudflare Pages, Vercel, Netlify, GitHub Pages)
 
 ## Use Cases
@@ -88,16 +88,30 @@ Requires `SharedArrayBuffer`. The site is served with `Cross-Origin-Opener-Polic
 ## Project Structure
 
 ```
+public/
+└── robots.txt
 src/
+├── components/
+│   └── BlogLanguageSwitcher.astro
+├── content/
+│   └── blog/                 # Localized markdown posts (11 locales)
+├── layouts/
+│   ├── BlogIndexLayout.astro
+│   └── BlogPostLayout.astro
 ├── lib/
-│   └── i18n.js               # Locale data, SEO metadata, demo texts
+│   ├── blog.ts               # Blog collection helpers & locale routing
+│   └── i18n.js               # Locale metadata, UI copy, SEO metadata, demos
 ├── pages/
-│   └── [...locale].astro     # Single template, 4 locale routes
-└── styles/
-    └── global.css            # Tailwind v4 theme + custom utility classes
+│   ├── [...locale].astro     # Main app template (11 locale routes)
+│   ├── 404.astro
+│   ├── blog/                 # English blog routes
+│   └── [lang]/blog/          # Localized blog routes
+├── styles/
+│   └── global.css            # Tailwind v4 theme + custom utility classes
+└── worker.ts                 # Cloudflare Worker (COOP/COEP + /hf/ model proxy)
 ```
 
-Routing uses Astro's rest-parameter dynamic route so `/`, `/ja`, `/zh-hans`, `/zh-hant` share one template.
+Routing uses Astro's rest-parameter dynamic route so `/` and all localized paths (`/ja`, `/zh-hans`, `/zh-hant`, `/es`, `/de`, `/fr`, `/ru`, `/pt-br`, `/ar`, `/ko`) share one template.
 
 ## FAQ
 
