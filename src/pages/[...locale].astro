@@ -1746,7 +1746,12 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         {
           label: "secret",
           priority: 100,
-          regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-(?:live|test|proj|ant-api\d+)?-?[A-Za-z0-9_-]{12,}\b|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g
+          regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-(?:live|test|proj|ant-api\d+)?-?[A-Za-z0-9_-]{12,}\b|\bglpat-[A-Za-z0-9-]{20,}\b|\bxox[bpors]-[A-Za-z0-9-]{10,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Za-z0-9_-]{35}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/-]{20,512}=*/g
+        },
+        {
+          label: "secret",
+          priority: 98,
+          regex: /\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b|\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b|\b0x(?!0{40}\b)[0-9A-Fa-f]{40}\b/g
         },
         {
           label: "private_url",
@@ -1756,7 +1761,7 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         {
           label: "account_number",
           priority: 85,
-          regex: /\b(?:[A-Z]{2,6}-){1,3}\d{4,}(?:-\d{2,})*\b/g
+          regex: /\b[A-Z]{2}\d{2}[A-Z0-9]{4}\d{7}[A-Z0-9]{0,16}\b|\b(?:[A-Z]{2,6}-){1,3}\d{4,}(?:-\d{2,})*\b/g
         },
         {
           label: "private_date",
