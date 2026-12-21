@@ -1,0 +1,544 @@
+// Zero-dependency deterministic PII & secret redaction core.
+// Runs in pure JS/CPU with 0 model downloads, designed to pair with optional ML
+// token-classification models (openai/privacy-filter, nym-pii-multilingual-ONNX).
+
+export type CanonicalLabel =
+  | "private_person"
+  | "private_email"
+  | "private_phone"
+  | "private_address"
+  | "account_number"
+  | "private_date"
+  | "private_url"
+  | "secret";
+
+export interface Span {
+  label: CanonicalLabel | string;
+  score: number;
+  text: string;
+  start: number;
+  end: number;
+  source?: string;
+  priority?: number;
+}
+
+export interface CustomRule {
+  label: CanonicalLabel;
+  pattern: string;
+  flags?: string;
+}
+
+export interface ScanOptions {
+  customWords?: string[];
+  customRules?: CustomRule[];
+}
+
+export interface TokenVault {
+  valueToToken: Map<string, string>;
+  tokenToValue: Map<string, string>;
+  counters: Map<string, number>;
+}
+
+export const CANONICAL_LABELS: CanonicalLabel[] = [
+  "account_number",
+  "private_address",
+  "private_email",
+  "private_person",
+  "private_phone",
+  "private_url",
+  "private_date",
+  "secret"
+];
+
+const CANONICAL_LABEL_SET = new Set<string>(CANONICAL_LABELS);
+
+const NYM_LABEL_MAP: Record<string, CanonicalLabel> = {
+  GIVEN_NAME: "private_person",
+  SURNAME: "private_person",
+  FIRST_NAME: "private_person",
+  LAST_NAME: "private_person",
+  NAME: "private_person",
+  PERSON: "private_person",
+  USERNAME: "private_person",
+  EMAIL: "private_email",
+  EMAIL_ADDRESS: "private_email",
+  PHONE: "private_phone",
+  PHONE_NUMBER: "private_phone",
+  TELEPHONE: "private_phone",
+  MOBILE: "private_phone",
+  FAX: "private_phone",
+  STREET_ADDRESS: "private_address",
+  STREET_NAME: "private_address",
+  BUILDING_NUMBER: "private_address",
+  CITY: "private_address",
+  STATE: "private_address",
+  COUNTY: "private_address",
+  COUNTRY: "private_address",
+  ZIP_CODE: "private_address",
+  POSTAL_CODE: "private_address",
+  ADDRESS: "private_address",
+  LOCATION: "private_address",
+  SECONDARY_ADDRESS: "private_address",
+  ACCOUNT_NUMBER: "account_number",
+  BANK_ACCOUNT: "account_number",
+  CUSTOMER_ID: "account_number",
+  USER_ID: "account_number",
+  EMPLOYEE_ID: "account_number",
+  ROUTING_NUMBER: "account_number",
+  IBAN: "account_number",
+  CREDIT_CARD: "account_number",
+  CARD_NUMBER: "account_number",
+  TAX_ID: "account_number",
+  SSN: "account_number",
+  NATIONAL_ID: "account_number",
+  PASSPORT: "account_number",
+  DRIVER_LICENSE: "account_number",
+  LICENSE_NUMBER: "account_number",
+  DATE: "private_date",
+  DATE_OF_BIRTH: "private_date",
+  DOB: "private_date",
+  TIME: "private_date",
+  URL: "private_url",
+  WEBSITE: "private_url",
+  IP_ADDRESS: "private_url",
+  IPV4: "private_url",
+  IPV6: "private_url",
+  PASSWORD: "secret",
+  SECRET: "secret",
+  API_KEY: "secret",
+  TOKEN: "secret",
+  PIN: "secret",
+  CVV: "secret",
+  ACCESS_KEY: "secret",
+  PRIVATE_KEY: "secret"
+};
+
+export function mapToCanonicalLabel(rawLabel: string): string {
+  if (CANONICAL_LABEL_SET.has(rawLabel)) return rawLabel;
+  const normalized = String(rawLabel || "")
+    .replace(/^[BIES]-/i, "")
+    .trim()
+    .toUpperCase();
+  return NYM_LABEL_MAP[normalized] || rawLabel;
+}
+
+const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/;
+
+/**
+ * Normalize text with NFKC and strip zero-width characters while keeping an index
+ * map back to the original string so returned span offsets always slice `source`.
+ */
+export function normalizeWithOffsetMap(source: string): {
+  normalized: string;
+  toOrigStart: number[];
+  toOrigEnd: number[];
+} {
+  let normalized = "";
+  const toOrigStart: number[] = [];
+  const toOrigEnd: number[] = [];
+
+  for (let i = 0; i < source.length; ) {
+    const codePoint = source.codePointAt(i)!;
+    const charLen = codePoint > 0xffff ? 2 : 1;
+    const ch = source.slice(i, i + charLen);
+    if (!ZERO_WIDTH_RE.test(ch)) {
+      const nfkc = ch.normalize("NFKC");
+      for (let j = 0; j < nfkc.length; j++) {
+        normalized += nfkc[j];
+        toOrigStart.push(i);
+        toOrigEnd.push(i + charLen);
+      }
+    }
+    i += charLen;
+  }
+
+  return { normalized, toOrigStart, toOrigEnd };
+}
+
+export function luhnValid(raw: string): boolean {
+  const digits = raw.replace(/[\s-]/g, "");
+  if (!/^\d{13,19}$/.test(digits)) return false;
+  let sum = 0;
+  let dbl = false;
+  for (let i = digits.length - 1; i >= 0; i--) {
+    let n = digits.charCodeAt(i) - 48;
+    if (dbl) {
+      n *= 2;
+      if (n > 9) n -= 9;
+    }
+    sum += n;
+    dbl = !dbl;
+  }
+  return sum % 10 === 0;
+}
+
+export function ibanMod97Valid(raw: string): boolean {
+  const iban = raw.replace(/\s+/g, "").toUpperCase();
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)) return false;
+  const rearranged = iban.slice(4) + iban.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i++) {
+    const code = rearranged.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      remainder = (remainder * 10 + (code - 48)) % 97;
+    } else if (code >= 65 && code <= 90) {
+      const val = code - 55; // A=10..Z=35
+      remainder = (remainder * (val >= 10 ? 100 : 10) + val) % 97;
+    } else {
+      return false;
+    }
+  }
+  return remainder === 1;
+}
+
+export function cnIdCardValid(raw: string): boolean {
+  const id = raw.toUpperCase();
+  if (!/^[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dX]$/.test(id)) {
+    return false;
+  }
+  const weights = [7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2];
+  const checkMap = ["1", "0", "X", "9", "8", "7", "6", "5", "4", "3", "2"];
+  let sum = 0;
+  for (let i = 0; i < 17; i++) {
+    sum += (id.charCodeAt(i) - 48) * weights[i];
+  }
+  return checkMap[sum % 11] === id[17];
+}
+
+export function shannonEntropy(input: string): number {
+  if (!input.length) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of input) {
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / input.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+interface RuleDef {
+  label: CanonicalLabel;
+  source: string;
+  priority: number;
+  regex: RegExp;
+  validate?: (match: string) => boolean;
+}
+
+const BUILTIN_RULES: RuleDef[] = [
+  {
+    label: "secret",
+    source: "private_key",
+    priority: 110,
+    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+  },
+  {
+    label: "secret",
+    source: "api_key",
+    priority: 100,
+    regex:
+      /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-(?:live|test|proj|ant-api\d+)?-?[A-Za-z0-9_-]{12,}\b|\bglpat-[A-Za-z0-9-]{20,}\b|\bxox[bpors]-[A-Za-z0-9-]{10,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Za-z0-9_-]{35}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/-]{20,512}=*/g
+  },
+  {
+    label: "secret",
+    source: "kv_secret",
+    priority: 99,
+    regex:
+      /\b(?:api[_-]?key|secret|password|passwd|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*["']?([A-Za-z0-9._~+/=!@#$%^&*-]{12,128})["']?/gi,
+    validate: (val) => shannonEntropy(val) >= 3.2
+  },
+  {
+    label: "secret",
+    source: "ssn",
+    priority: 98,
+    regex: /\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/g
+  },
+  {
+    label: "secret",
+    source: "mac",
+    priority: 96,
+    regex: /\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b/g
+  },
+  {
+    label: "secret",
+    source: "ipv4",
+    priority: 96,
+    regex: /\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b/g
+  },
+  {
+    label: "secret",
+    source: "eth_wallet",
+    priority: 96,
+    regex: /\b0x(?!0{40}\b)[0-9A-Fa-f]{40}\b/g
+  },
+  {
+    label: "private_url",
+    source: "url",
+    priority: 95,
+    regex: /https?:\/\/[^\s<>"{}|\\^`]+/g
+  },
+  {
+    label: "private_email",
+    source: "email",
+    priority: 94,
+    regex: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g
+  },
+  {
+    label: "account_number",
+    source: "credit_card",
+    priority: 93,
+    regex: /\b(?:\d[ -]*?){13,19}\b/g,
+    validate: luhnValid
+  },
+  {
+    label: "account_number",
+    source: "iban",
+    priority: 92,
+    regex: /\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b/g,
+    validate: ibanMod97Valid
+  },
+  {
+    label: "account_number",
+    source: "cn_id",
+    priority: 91,
+    regex: /\b[1-9]\d{16}[\dXx]\b/g,
+    validate: cnIdCardValid
+  },
+  {
+    label: "account_number",
+    source: "structured_id",
+    priority: 85,
+    regex: /\b(?:[A-Z]{2,6}-){1,3}\d{4,}(?:-\d{2,})*\b/g
+  },
+  {
+    label: "private_phone",
+    source: "phone",
+    priority: 82,
+    regex:
+      /\+\d{1,3}(?:[\s.-]\(?\d{1,10}\)?){2,5}\b|(?:\(\d{2,4}\)[\s.-]?)?\d{2,4}[\s.-]\d{3,4}[\s.-]\d{3,4}\b/g,
+    validate: (val) => {
+      const digits = val.replace(/\D/g, "");
+      return digits.length >= 7 && digits.length <= 15;
+    }
+  },
+  {
+    label: "private_date",
+    source: "date",
+    priority: 75,
+    regex:
+      /\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}\.?\s+(?:de\s+)?(?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|janeiro|fevereiro|março|maio|junho|julho|outubro|novembro|dezembro|Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر)(?:\s+de)?\s+\d{4}(?:\s*года)?(?=$|[\s.,;:!?)]|$)|\d{4}\s*[年년]\s*\d{1,2}\s*[月월]\s*\d{1,2}\s*[日일]/gi
+  }
+];
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Scan text deterministically with zero model downloads.
+ * Returns normalized spans whose `start`/`end` indices map cleanly onto `source`.
+ */
+export function scanDeterministic(source: string, options: ScanOptions = {}): Span[] {
+  if (!source) return [];
+  const { normalized, toOrigStart, toOrigEnd } = normalizeWithOffsetMap(source);
+  const hits: Span[] = [];
+
+  for (const rule of BUILTIN_RULES) {
+    rule.regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = rule.regex.exec(normalized)) !== null) {
+      let startIdx = match.index;
+      let rawText = match[0];
+
+      // For key-value secret rules, redact only the secret value (group 1)
+      if (rule.source === "kv_secret" && match[1]) {
+        const valueOffset = match[0].indexOf(match[1]);
+        if (valueOffset >= 0) {
+          startIdx += valueOffset;
+          rawText = match[1];
+        }
+      }
+
+      if (rule.validate && !rule.validate(rawText)) continue;
+
+      const endIdx = startIdx + rawText.length;
+      if (endIdx <= startIdx) continue;
+      const origStart = toOrigStart[startIdx];
+      const origEnd = toOrigEnd[endIdx - 1];
+      if (origStart === undefined || origEnd === undefined || origEnd <= origStart) continue;
+
+      hits.push({
+        label: rule.label,
+        score: 0.99,
+        text: source.slice(origStart, origEnd),
+        start: origStart,
+        end: origEnd,
+        source: rule.source,
+        priority: rule.priority
+      });
+    }
+  }
+
+  for (const word of options.customWords ?? []) {
+    const trimmed = word.trim();
+    if (!trimmed) continue;
+    const wordRe = new RegExp(escapeRegex(trimmed), "gi");
+    let match: RegExpExecArray | null;
+    while ((match = wordRe.exec(normalized)) !== null) {
+      const origStart = toOrigStart[match.index];
+      const origEnd = toOrigEnd[match.index + match[0].length - 1];
+      hits.push({
+        label: "secret",
+        score: 1,
+        text: source.slice(origStart, origEnd),
+        start: origStart,
+        end: origEnd,
+        source: "custom_word",
+        priority: 120
+      });
+    }
+  }
+
+  for (const custom of options.customRules ?? []) {
+    if (!custom.pattern) continue;
+    try {
+      const flags = custom.flags?.includes("g") ? custom.flags : `${custom.flags ?? ""}g`;
+      const customRe = new RegExp(custom.pattern, flags);
+      let match: RegExpExecArray | null;
+      while ((match = customRe.exec(normalized)) !== null) {
+        if (!match[0]) {
+          customRe.lastIndex++;
+          continue;
+        }
+        const origStart = toOrigStart[match.index];
+        const origEnd = toOrigEnd[match.index + match[0].length - 1];
+        hits.push({
+          label: custom.label,
+          score: 1,
+          text: source.slice(origStart, origEnd),
+          start: origStart,
+          end: origEnd,
+          source: "custom_rule",
+          priority: 115
+        });
+      }
+    } catch {
+      // Ignore invalid user-supplied regex
+    }
+  }
+
+  return hits;
+}
+
+export function mergeAdjacentSameLabelSpans(source: string, spans: Span[]): Span[] {
+  const sorted = spans
+    .filter((span) => span.start >= 0 && span.end > span.start)
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const merged: Span[] = [];
+  for (const span of sorted) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.label === span.label && span.start >= prev.end) {
+      const gap = source.slice(prev.end, span.start);
+      if (gap === "" || /^\s+$/.test(gap)) {
+        prev.end = span.end;
+        prev.text = source.slice(prev.start, prev.end);
+        prev.score = Math.min(prev.score, span.score);
+        continue;
+      }
+    }
+    merged.push({ ...span });
+  }
+  return merged;
+}
+
+export function resolveSpanConflicts(modelSpans: Span[], deterministicSpans: Span[]): Span[] {
+  const accepted = [...deterministicSpans].sort(
+    (a, b) => (b.priority ?? 0) - (a.priority ?? 0) || b.end - b.start - (a.end - a.start)
+  );
+  const chosen: Span[] = [];
+
+  for (const det of accepted) {
+    const overlaps = chosen.some((c) => det.start < c.end && det.end > c.start);
+    if (!overlaps) {
+      chosen.push({
+        label: det.label,
+        score: det.score,
+        text: det.text,
+        start: det.start,
+        end: det.end,
+        source: det.source
+      });
+    }
+  }
+
+  for (const span of modelSpans) {
+    if (span.start < 0 || span.end <= span.start) continue;
+    if (!CANONICAL_LABEL_SET.has(span.label)) continue;
+    const overlaps = chosen.some((c) => span.start < c.end && span.end > c.start);
+    if (!overlaps) {
+      chosen.push(span);
+    }
+  }
+
+  return chosen.sort((a, b) => a.start - b.start || b.end - a.end);
+}
+
+export function getEffectiveSpans(spans: Span[]): Span[] {
+  const sorted = spans
+    .filter((span) => span.start >= 0 && span.end > span.start)
+    .sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const effective: Span[] = [];
+  let cursor = 0;
+  for (const span of sorted) {
+    if (span.start < cursor) continue;
+    effective.push(span);
+    cursor = span.end;
+  }
+  return effective;
+}
+
+export function createTokenVault(): TokenVault {
+  return {
+    valueToToken: new Map(),
+    tokenToValue: new Map(),
+    counters: new Map()
+  };
+}
+
+export function tokenForValue(vault: TokenVault, label: string, originalValue: string): string {
+  const key = `${label}\u0000${originalValue}`;
+  const existing = vault.valueToToken.get(key);
+  if (existing) return existing;
+
+  const next = (vault.counters.get(label) ?? 0) + 1;
+  vault.counters.set(label, next);
+  const token = `{{${label.toUpperCase()}_${next}}}`;
+  vault.valueToToken.set(key, token);
+  vault.tokenToValue.set(token, originalValue);
+  return token;
+}
+
+export function redactWithVault(
+  source: string,
+  effectiveSpans: Span[],
+  vault: TokenVault
+): string {
+  let cursor = 0;
+  let output = "";
+  for (const span of effectiveSpans) {
+    output += source.slice(cursor, span.start);
+    const original = source.slice(span.start, span.end);
+    output += tokenForValue(vault, span.label, original);
+    cursor = span.end;
+  }
+  return output + source.slice(cursor);
+}
+
+export function restoreWithVault(text: string, vault: TokenVault): string {
+  if (!text || vault.tokenToValue.size === 0) return text;
+  return text.replace(/\{\{[A-Z0-9_]+\}\}/g, (token) => vault.tokenToValue.get(token) ?? token);
+}

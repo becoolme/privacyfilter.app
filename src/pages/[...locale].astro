@@ -349,13 +349,19 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
                 aria-label={t.spansBadgeLabel}
               >0</span>
             </div>
-            <button
-              id="copyButton"
-              type="button"
-              disabled
-              class="min-h-[38px] px-3.5 border border-line bg-white text-text font-bold cursor-pointer hover:border-accent hover:text-accent disabled:opacity-55 disabled:cursor-not-allowed transition-colors"
-              >{t.copyButton}</button
-            >
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="inline-flex items-center gap-1.5 text-xs text-muted cursor-pointer select-none">
+                <input id="reversibleToggle" type="checkbox" class="accent-accent" />
+                {t.reversibleLabel ?? "Reversible"}
+              </label>
+              <button
+                id="copyButton"
+                type="button"
+                disabled
+                class="min-h-[38px] px-3.5 border border-line bg-white text-text font-bold cursor-pointer hover:border-accent hover:text-accent disabled:opacity-55 disabled:cursor-not-allowed transition-colors"
+                >{t.copyButton}</button
+              >
+            </div>
           </div>
           <div class="grid bg-[#fbfcfe]">
             <section>
@@ -373,6 +379,43 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
                 id="redactedText"
                 class="w-full min-h-[160px] m-0 border-0 px-[18px] pt-3.5 pb-[18px] resize-y bg-[#fbfcfe] text-text text-[15px] leading-[1.65] whitespace-pre-wrap"
                 >{t.redactedIdle}</pre>
+            </section>
+            <details class="border-t border-line bg-white">
+              <summary class="cursor-pointer px-[18px] py-2.5 text-xs font-semibold text-muted select-none">
+                {t.customWordsTitle ?? "Custom masked words (local only)"}
+              </summary>
+              <div class="px-[18px] pb-3.5">
+                <input
+                  id="customWordsInput"
+                  type="text"
+                  placeholder="ProjectTitan, db.internal.example"
+                  class="w-full px-3 py-2 border border-line bg-[#fbfcfe] text-sm text-text focus:outline focus:outline-2 focus:[outline-color:rgba(23,105,224,0.25)]"
+                />
+                <p class="mt-1.5 mb-0 text-[11px] text-muted">
+                  {t.customWordsHint ?? "Comma-separated terms stored only in your browser localStorage."}
+                </p>
+              </div>
+            </details>
+            <section id="restorePanel" class="hidden border-t border-line bg-white px-[18px] py-3.5">
+              <div class="flex items-center justify-between gap-2 mb-2">
+                <h3 class="m-0 text-[13px] font-bold text-muted">{t.restoreTitle ?? "Restore placeholders from AI reply"}</h3>
+                <button
+                  id="restoreButton"
+                  type="button"
+                  class="inline-flex min-h-[30px] items-center justify-center px-2.5 border border-line bg-white text-xs text-text font-bold cursor-pointer hover:border-accent hover:text-accent transition-colors"
+                >{t.restoreButton ?? "Restore"}</button>
+              </div>
+              <textarea
+                id="restoreInput"
+                spellcheck="false"
+                rows="3"
+                placeholder="Paste text containing {{PRIVATE_PERSON_1}}, {{PRIVATE_EMAIL_1}}, ..."
+                class="w-full m-0 border border-line p-2.5 bg-[#fbfcfe] text-text text-sm leading-relaxed resize-y"
+              ></textarea>
+              <pre
+                id="restoreOutput"
+                class="hidden mt-2 mb-0 border border-line p-2.5 bg-[#fbfcfe] text-text text-sm leading-relaxed whitespace-pre-wrap"
+              ></pre>
             </section>
           </div>
         </div>
@@ -752,6 +795,16 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
       import { pipeline, env } from "@huggingface/transformers";
       import { createWorker } from "tesseract.js";
       import { i18n, demos } from "../lib/i18n.js";
+      import {
+        createTokenVault,
+        getEffectiveSpans,
+        mapToCanonicalLabel,
+        mergeAdjacentSameLabelSpans,
+        redactWithVault,
+        resolveSpanConflicts,
+        restoreWithVault,
+        scanDeterministic
+      } from "../lib/redactor";
 
       env.allowLocalModels = false;
       env.remoteHost =
@@ -787,6 +840,12 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
       const inputText = document.querySelector("#inputText");
       const runButton = document.querySelector("#runButton");
       const copyButton = document.querySelector("#copyButton");
+      const reversibleToggle = document.querySelector("#reversibleToggle");
+      const customWordsInput = document.querySelector("#customWordsInput");
+      const restorePanel = document.querySelector("#restorePanel");
+      const restoreInput = document.querySelector("#restoreInput");
+      const restoreButton = document.querySelector("#restoreButton");
+      const restoreOutput = document.querySelector("#restoreOutput");
       const demoStrip = document.querySelector("#demoStrip");
       const annotatedText = document.querySelector("#annotatedText");
       const redactedText = document.querySelector("#redactedText");
@@ -814,6 +873,17 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
       let lastRedacted = "";
       let lastSource = "";
       let lastSpans = [];
+      let activeTokenVault = createTokenVault();
+      const CUSTOM_WORDS_STORAGE_KEY = "pf_custom_words";
+      const readCustomWords = () =>
+        String(customWordsInput?.value ?? "")
+          .split(",")
+          .map((w) => w.trim())
+          .filter(Boolean);
+      try {
+        const savedWords = localStorage.getItem(CUSTOM_WORDS_STORAGE_KEY);
+        if (savedWords && customWordsInput) customWordsInput.value = savedWords;
+      } catch {}
       const initialLang = document.documentElement.lang || "en";
       let currentLocale = i18n[initialLang] ? initialLang : "en";
       let modelPromise = null;
@@ -1670,179 +1740,6 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         if (!maskDragState) imageCanvas.style.cursor = "crosshair";
       };
 
-      const nymLabelMap = {
-        GIVEN_NAME: "private_person",
-        SURNAME: "private_person",
-        FIRST_NAME: "private_person",
-        LAST_NAME: "private_person",
-        NAME: "private_person",
-        PERSON: "private_person",
-        USERNAME: "private_person",
-        EMAIL: "private_email",
-        EMAIL_ADDRESS: "private_email",
-        PHONE: "private_phone",
-        PHONE_NUMBER: "private_phone",
-        TELEPHONE: "private_phone",
-        MOBILE: "private_phone",
-        FAX: "private_phone",
-        STREET_ADDRESS: "private_address",
-        STREET_NAME: "private_address",
-        BUILDING_NUMBER: "private_address",
-        CITY: "private_address",
-        STATE: "private_address",
-        COUNTY: "private_address",
-        COUNTRY: "private_address",
-        ZIP_CODE: "private_address",
-        POSTAL_CODE: "private_address",
-        ADDRESS: "private_address",
-        LOCATION: "private_address",
-        SECONDARY_ADDRESS: "private_address",
-        ACCOUNT_NUMBER: "account_number",
-        BANK_ACCOUNT: "account_number",
-        CUSTOMER_ID: "account_number",
-        USER_ID: "account_number",
-        EMPLOYEE_ID: "account_number",
-        ROUTING_NUMBER: "account_number",
-        IBAN: "account_number",
-        CREDIT_CARD: "account_number",
-        CARD_NUMBER: "account_number",
-        TAX_ID: "account_number",
-        SSN: "account_number",
-        NATIONAL_ID: "account_number",
-        PASSPORT: "account_number",
-        DRIVER_LICENSE: "account_number",
-        LICENSE_NUMBER: "account_number",
-        DATE: "private_date",
-        DATE_OF_BIRTH: "private_date",
-        DOB: "private_date",
-        TIME: "private_date",
-        URL: "private_url",
-        WEBSITE: "private_url",
-        IP_ADDRESS: "private_url",
-        IPV4: "private_url",
-        IPV6: "private_url",
-        PASSWORD: "secret",
-        SECRET: "secret",
-        API_KEY: "secret",
-        TOKEN: "secret",
-        PIN: "secret",
-        CVV: "secret",
-        ACCESS_KEY: "secret",
-        PRIVATE_KEY: "secret"
-      };
-
-      const canonicalLabelSet = new Set(Object.keys(labelColors));
-
-      const mapToCanonicalLabel = (rawLabel) => {
-        if (canonicalLabelSet.has(rawLabel)) return rawLabel;
-        const normalized = String(rawLabel || "")
-          .replace(/^[BIES]-/i, "")
-          .trim()
-          .toUpperCase();
-        return nymLabelMap[normalized] || rawLabel;
-      };
-
-      const supplementRegexRules = [
-        {
-          label: "secret",
-          priority: 100,
-          regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-(?:live|test|proj|ant-api\d+)?-?[A-Za-z0-9_-]{12,}\b|\bglpat-[A-Za-z0-9-]{20,}\b|\bxox[bpors]-[A-Za-z0-9-]{10,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Za-z0-9_-]{35}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/-]{20,512}=*/g
-        },
-        {
-          label: "secret",
-          priority: 98,
-          regex: /\b(?!000|666|9\d{2})\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b|\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|\b(?:(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)\b|\b0x(?!0{40}\b)[0-9A-Fa-f]{40}\b/g
-        },
-        {
-          label: "private_url",
-          priority: 95,
-          regex: /https?:\/\/[^\s<>"{}|\\^`]+/g
-        },
-        {
-          label: "account_number",
-          priority: 85,
-          regex: /\b[A-Z]{2}\d{2}[A-Z0-9]{4}\d{7}[A-Z0-9]{0,16}\b|\b(?:[A-Z]{2,6}-){1,3}\d{4,}(?:-\d{2,})*\b/g
-        },
-        {
-          label: "private_date",
-          priority: 75,
-          regex: /\b\d{4}[/-]\d{1,2}[/-]\d{1,2}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b|\b\d{1,2}\.?\s+(?:de\s+)?(?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|janeiro|fevereiro|março|maio|junho|julho|outubro|novembro|dezembro|Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember|января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря|يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر)(?:\s+de)?\s+\d{4}(?:\s*года)?(?=$|[\s.,;:!?)]|$)|\d{4}\s*[年년]\s*\d{1,2}\s*[月월]\s*\d{1,2}\s*[日일]/gi
-        }
-      ];
-
-      const detectRegexSupplements = (source) => {
-        const hits = [];
-        for (const rule of supplementRegexRules) {
-          rule.regex.lastIndex = 0;
-          let match;
-          while ((match = rule.regex.exec(source)) !== null) {
-            const text = match[0];
-            hits.push({
-              label: rule.label,
-              score: 0.99,
-              text,
-              start: match.index,
-              end: match.index + text.length,
-              priority: rule.priority
-            });
-          }
-        }
-        return hits;
-      };
-
-      const mergeAdjacentSameLabelSpans = (source, spans) => {
-        const sorted = spans
-          .filter((span) => span.start >= 0 && span.end > span.start)
-          .sort((a, b) => a.start - b.start || b.end - a.end);
-
-        const merged = [];
-        for (const span of sorted) {
-          const prev = merged[merged.length - 1];
-          if (prev && prev.label === span.label && span.start >= prev.end) {
-            const gap = source.slice(prev.end, span.start);
-            const isCjkJoin = gap === "";
-            const isSpaceJoin = /^\s+$/.test(gap);
-            if (isCjkJoin || isSpaceJoin) {
-              prev.end = span.end;
-              prev.text = source.slice(prev.start, prev.end);
-              prev.score = Math.min(prev.score, span.score);
-              continue;
-            }
-          }
-          merged.push({ ...span });
-        }
-        return merged;
-      };
-
-      const resolveSpanConflicts = (modelSpans, supplementSpans) => {
-        // Prefer regex supplements for secret/url/account/date when overlapping model spans
-        const accepted = [...supplementSpans].sort(
-          (a, b) => (b.priority ?? 0) - (a.priority ?? 0) || (b.end - b.start) - (a.end - a.start)
-        );
-        const chosen = [];
-        for (const sup of accepted) {
-          const overlaps = chosen.some((c) => sup.start < c.end && sup.end > c.start);
-          if (!overlaps) {
-            chosen.push({
-              label: sup.label,
-              score: sup.score,
-              text: sup.text,
-              start: sup.start,
-              end: sup.end
-            });
-          }
-        }
-        for (const span of modelSpans) {
-          if (span.start < 0 || span.end <= span.start) continue;
-          if (!canonicalLabelSet.has(span.label)) continue;
-          const overlaps = chosen.some((c) => span.start < c.end && span.end > c.start);
-          if (!overlaps) {
-            chosen.push(span);
-          }
-        }
-        return chosen.sort((a, b) => a.start - b.start || b.end - a.end);
-      };
-
       const normalizeSpan = (span, source, searchFrom) => {
         const rawLabel = span.entity_group || span.entity || "unknown";
         const label = activeModelTier === "fallback" ? mapToCanonicalLabel(rawLabel) : rawLabel;
@@ -1867,7 +1764,17 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         };
       };
 
+      const scanInstant = (source) => {
+        const deterministic = scanDeterministic(source, { customWords: readCustomWords() });
+        return mergeAdjacentSameLabelSpans(source, resolveSpanConflicts([], deterministic));
+      };
+
       const classifyText = async (source) => {
+        const deterministic = scanDeterministic(source, { customWords: readCustomWords() });
+        if (!classifier) {
+          return mergeAdjacentSameLabelSpans(source, resolveSpanConflicts([], deterministic));
+        }
+
         const raw = await classifier(source, { aggregation_strategy: "simple" });
         let searchFrom = 0;
         const modelSpans = raw
@@ -1878,31 +1785,19 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
           })
           .filter((span) => span.text);
 
-        if (activeModelTier !== "fallback") {
+        if (activeModelTier !== "fallback" && deterministic.length === 0) {
           return modelSpans;
         }
 
-        const supplements = detectRegexSupplements(source);
-        const resolved = resolveSpanConflicts(modelSpans, supplements);
+        const resolved = resolveSpanConflicts(modelSpans, deterministic);
         return mergeAdjacentSameLabelSpans(source, resolved);
       };
 
-      const getEffectiveSpans = (spans) => {
-        const sorted = spans
-          .filter((span) => span.start >= 0 && span.end > span.start)
-          .sort((a, b) => a.start - b.start || b.end - a.end);
-
-        const effective = [];
-        let cursor = 0;
-        for (const span of sorted) {
-          if (span.start < cursor) continue;
-          effective.push(span);
-          cursor = span.end;
-        }
-        return effective;
-      };
-
       const redact = (source, effectiveSpans) => {
+        if (reversibleToggle?.checked) {
+          activeTokenVault = createTokenVault();
+          return redactWithVault(source, effectiveSpans, activeTokenVault);
+        }
         let cursor = 0;
         let output = "";
 
@@ -2032,15 +1927,43 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
         }, delay);
       };
 
+      const applyInstantPreview = () => {
+        const source = inputText.value.trim();
+        if (!source) {
+          lastSource = "";
+          lastSpans = [];
+          lastRedacted = "";
+          copyButton.disabled = true;
+          annotatedText.textContent = t("annotatedIdle");
+          redactedText.textContent = t("redactedIdle");
+          updateSpanCount(0);
+          return;
+        }
+        lastSource = source;
+        lastSpans = scanInstant(source);
+        renderResult();
+      };
+
       inputText.addEventListener("input", () => {
-        lastSource = "";
-        lastSpans = [];
-        lastRedacted = "";
-        copyButton.disabled = true;
-        annotatedText.textContent = t("annotatedIdle");
-        redactedText.textContent = t("redactedIdle");
-        updateSpanCount(0);
+        applyInstantPreview();
         scheduleDetection();
+      });
+      reversibleToggle?.addEventListener("change", () => {
+        restorePanel?.classList.toggle("hidden", !reversibleToggle.checked);
+        if (lastSource) renderResult();
+      });
+      customWordsInput?.addEventListener("input", () => {
+        try {
+          localStorage.setItem(CUSTOM_WORDS_STORAGE_KEY, customWordsInput.value);
+        } catch {}
+        applyInstantPreview();
+        if (classifier) scheduleDetection(250);
+      });
+      restoreButton?.addEventListener("click", () => {
+        if (!restoreInput || !restoreOutput) return;
+        const restored = restoreWithVault(restoreInput.value, activeTokenVault);
+        restoreOutput.textContent = restored;
+        restoreOutput.classList.toggle("hidden", !restored);
       });
       runButton.addEventListener("click", runDetection);
       imageDebugToggle.addEventListener("change", renderImageDebug);
@@ -2083,6 +2006,7 @@ const canonicalUrl = toAbsoluteUrl(currentPath);
       renderDemos();
       renderImageDemos();
       refreshDynamicText();
+      applyInstantPreview();
 
       const initialImageDemo = imageDemos[0];
       const initialImageSrc = createDemoImage(initialImageDemo);

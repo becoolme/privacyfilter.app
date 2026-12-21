@@ -14,6 +14,7 @@
     "check": "astro check",
     "preview": "astro preview",
     "lint": "node scripts/seo-lint.mjs",
+    "test": "node scripts/test-redactor.mjs",
     "prepare": "husky",
     "deploy": "pnpm build && wrangler deploy"
   },
