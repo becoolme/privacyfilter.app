@@ -85,4 +85,49 @@ for (const demo of demos) {
   }
 }
 
-console.log(`redactor tests passed (${demos.length} demos + validators + NFKC + vault).`);
+// 6. Sensitive object keys (JSON, JS, YAML, ENV), connection strings, HTTP headers
+const configSample = `{
+  "api_key": "short-key-123",
+  "clientSecret": "my-secret",
+  "empty_secret": "",
+  "null_password": null,
+  "env_api_key": "process.env.OPENAI_API_KEY",
+  "already_redacted": "[SECRET]",
+  "user_email": "alice@corp.example",
+  "fullName": "Alice Smith",
+  "shipping_address": "123 Market St, SF",
+  "database_url": "postgres://admin:s3cr3t@db.internal:5432/app",
+  "flag_token": true
+}`;
+const objHits = resolveSpanConflicts([], scanDeterministic(configSample));
+const hitTextSet = new Map(objHits.map((h) => [h.text, h.label]));
+assert.equal(hitTextSet.get("short-key-123"), "secret");
+assert.equal(hitTextSet.get("my-secret"), "secret");
+assert.equal(hitTextSet.get("alice@corp.example"), "private_email");
+assert.equal(hitTextSet.get("Alice Smith"), "private_person");
+assert.equal(hitTextSet.get("123 Market St, SF"), "private_address");
+assert.equal(hitTextSet.get("postgres://admin:s3cr3t@db.internal:5432/app"), "secret");
+assert.equal(hitTextSet.has("process.env.OPENAI_API_KEY"), false);
+assert.equal(hitTextSet.has("null"), false);
+assert.equal(hitTextSet.has("true"), false);
+assert.equal(hitTextSet.has("[SECRET]"), false);
+
+const envAndHeaderSample = [
+  "API_KEY=dev_key_999",
+  "const cfg = { apiKey: 'js_secret_val', db_password: \"hunter2\" };",
+  "Authorization: Basic dXNlcjpwYXNz",
+  "Cookie: session=abc123def",
+  "hf_AbCdEfGhIjKlMnOpQrStUvWxYz",
+  "whsec_1234567890abcdef"
+].join("\n");
+const envHits = resolveSpanConflicts([], scanDeterministic(envAndHeaderSample));
+const envTexts = envHits.map((h) => h.text);
+assert.ok(envTexts.includes("dev_key_999"), `missing dev_key_999 in ${envTexts}`);
+assert.ok(envTexts.includes("js_secret_val"), `missing js_secret_val in ${envTexts}`);
+assert.ok(envTexts.includes("hunter2"), `missing hunter2 in ${envTexts}`);
+assert.ok(envTexts.includes("Basic dXNlcjpwYXNz"), `missing Basic header in ${envTexts}`);
+assert.ok(envTexts.includes("session=abc123def"), `missing Cookie value in ${envTexts}`);
+assert.ok(envTexts.includes("hf_AbCdEfGhIjKlMnOpQrStUvWxYz"), `missing hf_ token in ${envTexts}`);
+assert.ok(envTexts.includes("whsec_1234567890abcdef"), `missing whsec_ token in ${envTexts}`);
+
+console.log(`redactor tests passed (${demos.length} demos + validators + NFKC + vault + object keys).`);

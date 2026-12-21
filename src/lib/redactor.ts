@@ -239,7 +239,19 @@ const BUILTIN_RULES: RuleDef[] = [
     source: "api_key",
     priority: 100,
     regex:
-      /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-(?:live|test|proj|ant-api\d+)?-?[A-Za-z0-9_-]{12,}\b|\bglpat-[A-Za-z0-9-]{20,}\b|\bxox[bpors]-[A-Za-z0-9-]{10,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Za-z0-9_-]{35}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/-]{20,512}=*/g
+      /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-(?:live|test|proj|ant-api\d+)?-?[A-Za-z0-9_-]{12,}\b|\bglpat-[A-Za-z0-9-]{20,}\b|\bxox[bpors]-[A-Za-z0-9-]{10,}\b|\bAKIA[0-9A-Z]{16}\b|\bAIza[A-Za-z0-9_-]{35}\b|\bhf_[A-Za-z0-9]{20,}\b|\bnpm_[A-Za-z0-9]{20,}\b|\bpypi-[A-Za-z0-9_-]{20,}\b|\bwhsec_[A-Za-z0-9]{16,}\b|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/-]{20,512}=*/g
+  },
+  {
+    label: "secret",
+    source: "connection_string",
+    priority: 100,
+    regex: /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?):\/\/[^:\s/@]+:[^@\s/]+@[^\s"'<>]+/gi
+  },
+  {
+    label: "secret",
+    source: "http_auth_header",
+    priority: 104,
+    regex: /\b(?:authorization|proxy-authorization|x-api-key|x-auth-token|x-access-token|cookie|set-cookie)\s*:\s*([^\r\n"']+)/gi
   },
   {
     label: "secret",
@@ -332,6 +344,123 @@ const BUILTIN_RULES: RuleDef[] = [
   }
 ];
 
+interface KeyRuleDef {
+  label: CanonicalLabel;
+  source: string;
+  priority: number;
+  keys: RegExp;
+}
+
+// Match sensitive key names in JSON ("api_key": "val"), JS ({ apiKey: 'val' }),
+// YAML (api_key: val), and ENV (API_KEY=val), masking only the value.
+const SENSITIVE_KEY_RULES: KeyRuleDef[] = [
+  {
+    label: "secret",
+    source: "object_key_secret",
+    priority: 102,
+    keys: /^(?:[a-z0-9_.-]*(?:api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|webhook[_-]?secret|signing[_-]?secret|app[_-]?secret|private[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|bot[_-]?token|api[_-]?token|session[_-]?token|id[_-]?token|csrf[_-]?token|password|passwd|pwd|passphrase|secret|token|authorization|cookie|set[_-]?cookie|x[_-]?api[_-]?key|cvv|cvc|pin|session[_-]?id|dsn|database[_-]?url|redis[_-]?url|mongodb[_-]?uri))$/i
+  },
+  {
+    label: "account_number",
+    source: "object_key_account",
+    priority: 90,
+    keys: /^(?:ssn|social[_-]?security|id[_-]?card|id[_-]?number|national[_-]?id|passport(?:[_-]?number)?|driver[_-]?license|bank[_-]?account|account[_-]?number|account[_-]?no|card[_-]?number|credit[_-]?card|iban|routing[_-]?number|tax[_-]?id|vat[_-]?number)$/i
+  },
+  {
+    label: "private_email",
+    source: "object_key_email",
+    priority: 88,
+    keys: /^(?:email|e[_-]?mail|user[_-]?email|contact[_-]?email|billing[_-]?email|recovery[_-]?email|work[_-]?email)$/i
+  },
+  {
+    label: "private_phone",
+    source: "object_key_phone",
+    priority: 86,
+    keys: /^(?:phone|phone[_-]?number|mobile|mobile[_-]?number|tel|telephone|cell|cell[_-]?phone|fax|contact[_-]?phone)$/i
+  },
+  {
+    label: "private_address",
+    source: "object_key_address",
+    priority: 84,
+    keys: /^(?:address|home[_-]?address|street|street[_-]?address|shipping[_-]?address|billing[_-]?address|mailing[_-]?address|postal[_-]?address)$/i
+  },
+  {
+    label: "private_person",
+    source: "object_key_person",
+    priority: 80,
+    keys: /^(?:full[_-]?name|first[_-]?name|last[_-]?name|given[_-]?name|surname|customer[_-]?name|user[_-]?name|recipient[_-]?name|real[_-]?name)$/i
+  }
+];
+
+const NON_SECRET_PLACEHOLDER_RE =
+  /^(?:null|undefined|true|false|none|n\/a|nil|nan|\[[A-Z_]+\]|\{\{[A-Z0-9_]+\}\}|<[^>]+>|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|process\.env\.[A-Za-z0-9_]+|os\.environ(?:\.get)?.*)$/i;
+
+function isMaskableKeyValue(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (NON_SECRET_PLACEHOLDER_RE.test(trimmed)) return false;
+  if (/^\*+$/.test(trimmed)) return false;
+  return true;
+}
+
+const OBJECT_KV_RE =
+  /(?:["']([A-Za-z_][A-Za-z0-9_.-]{1,64})["']|\b([A-Za-z_][A-Za-z0-9_.-]{1,64})\b)\s*([:=])\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\s,}\]#;]+))/g;
+
+function scanSensitiveObjectKeys(
+  normalized: string,
+  source: string,
+  toOrigStart: number[],
+  toOrigEnd: number[]
+): Span[] {
+  const hits: Span[] = [];
+  OBJECT_KV_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = OBJECT_KV_RE.exec(normalized)) !== null) {
+    const key = match[1] ?? match[2] ?? "";
+    const sep = match[3];
+    const value = match[4] ?? match[5] ?? match[6] ?? "";
+    if (!key || !isMaskableKeyValue(value)) continue;
+
+    // Avoid false positives on URL query params / prose when key is unquoted and sep is '='
+    // (Wait: ENV vars like API_KEY=foo ARE valid, so allow unquoted '=' for all matching keys!)
+    const matchedRule = SENSITIVE_KEY_RULES.find((rule) => rule.keys.test(key));
+    if (!matchedRule) continue;
+
+    // Locate the exact value inside the full match (skipping opening quote if quoted)
+    const isQuoted = match[4] !== undefined || match[5] !== undefined;
+    const sepIdx = match[0].indexOf(sep);
+    if (sepIdx < 0) continue;
+    const afterSep = match[0].slice(sepIdx + 1);
+    const valOffsetInAfter = afterSep.indexOf(value);
+    if (valOffsetInAfter < 0) continue;
+
+    // Guard against matching an opening quote as part of value offset when empty
+    const valueStart = match.index + sepIdx + 1 + valOffsetInAfter;
+    const valueEnd = valueStart + value.length;
+    if (valueEnd <= valueStart) continue;
+
+    // Skip single-char noise unless it's a quoted secret/password
+    if (!isQuoted && value.length < 3 && matchedRule.label !== "secret") continue;
+
+    const origStart = toOrigStart[valueStart];
+    const origEnd = toOrigEnd[valueEnd - 1];
+    if (origStart === undefined || origEnd === undefined || origEnd <= origStart) continue;
+
+    hits.push({
+      label: matchedRule.label,
+      score: 0.99,
+      text: source.slice(origStart, origEnd),
+      start: origStart,
+      end: origEnd,
+      source: matchedRule.source,
+      priority: matchedRule.priority
+    });
+  }
+
+  return hits;
+}
+
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -352,12 +481,12 @@ export function scanDeterministic(source: string, options: ScanOptions = {}): Sp
       let startIdx = match.index;
       let rawText = match[0];
 
-      // For key-value secret rules, redact only the secret value (group 1)
-      if (rule.source === "kv_secret" && match[1]) {
+      // For key-value secret & HTTP auth header rules, redact only the value (group 1)
+      if ((rule.source === "kv_secret" || rule.source === "http_auth_header") && match[1]) {
         const valueOffset = match[0].indexOf(match[1]);
         if (valueOffset >= 0) {
           startIdx += valueOffset;
-          rawText = match[1];
+          rawText = match[1].trim();
         }
       }
 
@@ -380,6 +509,8 @@ export function scanDeterministic(source: string, options: ScanOptions = {}): Sp
       });
     }
   }
+
+  hits.push(...scanSensitiveObjectKeys(normalized, source, toOrigStart, toOrigEnd));
 
   for (const word of options.customWords ?? []) {
     const trimmed = word.trim();
